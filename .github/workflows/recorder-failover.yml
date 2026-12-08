@@ -51,6 +51,12 @@ jobs:
           ffmpeg -version > /tmp/ffver.txt
           head -1 /tmp/ffver.txt
 
+      - name: Run regression tests
+        run: |
+          set -e
+          timeout 60 python tests/test_dedupe.py
+          timeout 60 python tests/test_blip_recovery.py
+
       - name: Check primary recorder (Render)
         id: primary
         env:

@@ -39,9 +39,17 @@ jobs:
 
       - name: Install dependencies
         run: |
+          set -e
           python -m pip install --upgrade pip
           pip install --no-cache-dir -r requirements.txt
-          ffmpeg -version | head -1
+          # GitHub's ubuntu image ships WITHOUT ffmpeg - install it explicitly.
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          command -v ffmpeg
+          ffmpeg -version > /tmp/ffver.txt
+          head -1 /tmp/ffver.txt
 
       - name: Check primary recorder (Render)
         id: primary
@@ -73,14 +81,23 @@ jobs:
           PRIMARY_HEALTH_URL: https://auto-recorder-1w7r.onrender.com/health
         run: |
           set -o pipefail
+          rc=0
           # 20640s = 5h44m. SIGINT lets ffmpeg finalize the current chunk
           # (moov atom) so the last video is still playable and gets sent.
-          timeout -k 120 --signal=SIGINT 20640 python monitor.py 2>&1 | tee recorder.log
-          echo "--- tail ---"
-          tail -n 20 recorder.log
+          timeout -k 120 --signal=SIGINT 20640 python monitor.py 2>&1 | tee recorder.log || rc=$?
+          echo "--- exit=$rc ---"
+          tail -n 30 recorder.log
+          # 124 = timeout, 130 = SIGINT, 143 = SIGTERM: the planned way to stop.
+          if [ "$rc" -eq 124 ] || [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; then
+            echo "Planned stop after the runner time budget - normal."
+            exit 0
+          fi
+          exit "$rc"
 
+      # Only chain after a job that actually recorded. A failed job must NOT
+      # chain (that turned into a tight loop before); cron retries it instead.
       - name: Chain next run
-        if: always() && steps.primary.outputs.up == 'false'
+        if: success() && steps.primary.outputs.up == 'false'
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |

@@ -59,6 +59,8 @@ HLS_TARGET_BW = int(os.environ.get("HLS_TARGET_BW", "1500000"))
 TG_MAX_BYTES = int(os.environ.get("TG_MAX_BYTES", str(48 * 1024 * 1024)))
 # Cap continuous record per detection wave (avoids stuck loops on stale liveness)
 WAVE_MAX_MIN = int(os.environ.get("WAVE_MAX_MIN", "360"))
+# How long a stream id stays blocked for OTHER models (white-label duplicates).
+DEDUPE_SEC = int(os.environ.get("DEDUPE_SEC", "900"))  # 15 min
 
 LOG = logging.getLogger("recorder")
 logging.basicConfig(
@@ -783,6 +785,27 @@ def process_live(name: str, live: dict, duration_s: int, state: dict) -> None:
     save_state(state)
 
 
+def _is_mirror_duplicate(
+    name: str,
+    key: str,
+    recent_keys: Dict[str, Tuple[str, float]],
+    now: Optional[float] = None,
+) -> bool:
+    """True only when ANOTHER model recorded this stream key moments ago.
+
+    KatrinBloom and JustKatrin are two names for stripchat stream 21286181, so
+    recording both would duplicate every chunk. The same model must never be
+    skipped: one CDN hiccup (403 / unknown MOUFLON key for a single probe)
+    would otherwise silence that model for the whole DEDUPE_SEC window.
+    """
+    now = time.time() if now is None else now
+    prev = recent_keys.get(key) if key else None
+    if not prev:
+        return False
+    prev_model, prev_ts = prev
+    return prev_model != name and (now - prev_ts) < DEDUPE_SEC
+
+
 def _primary_healthy() -> bool:
     """True when the primary (Render) recorder answers its health check.
 
@@ -823,9 +846,11 @@ def main():
 
     state = load_state()
     iteration = 0
-    # stream-key -> timestamp of last recorded chunk (dedupe white-label mirrors)
-    recent_keys: Dict[str, float] = {}
-    DEDUPE_SEC = int(os.environ.get("DEDUPE_SEC", "900"))  # 15 min
+    # stream-key -> (model that recorded it, timestamp). Used ONLY to stop two
+    # white-label names of the SAME stream (KatrinBloom == JustKatrin, id
+    # 21286181) recording in parallel. A model must never be skipped for its own
+    # recent chunk, otherwise one CDN hiccup costs a full DEDUPE_SEC of stream.
+    recent_keys: Dict[str, Tuple[str, float]] = {}
 
     while True:
         iteration += 1
@@ -843,12 +868,17 @@ def main():
                     state[name] = {"status": "offline", "ts": time.time()}
                     continue
 
-                # Skip white-label mirror of a stream recorded moments ago
+                # Skip only another model's white-label copy of this same stream.
                 key = live.get("key") or ""
-                if key and recent_keys.get(key, 0) > 0 and time.time() - recent_keys[key] < DEDUPE_SEC:
-                        LOG.info("[%s] LIVE but stream %s already recorded recently — skip", name, key)
-                        state[name] = {"status": "deduped", "ts": time.time()}
-                        continue
+                if _is_mirror_duplicate(name, key, recent_keys):
+                    LOG.info(
+                        "[%s] LIVE but stream %s is already recorded by %s — skip",
+                        name,
+                        key,
+                        recent_keys[key][0],
+                    )
+                    state[name] = {"status": "deduped", "ts": time.time()}
+                    continue
 
                 any_live = True
                 duration_s = (SC_CHUNK_MIN if MODELS[name]["platform"] == "stripchat" else CHUNK_MIN) * 60
@@ -868,7 +898,7 @@ def main():
                 while time.time() - wave_start < WAVE_MAX_MIN * 60:
                     process_live(name, live, duration_s, state)
                     if key:
-                        recent_keys[key] = time.time()
+                        recent_keys[key] = (name, time.time())
                     # Refresh immediately — no POLL_SEC wait while still live.
                     # check_live re-resolves the master URL (CDN rotates hosts)
                     live = check_live(name)

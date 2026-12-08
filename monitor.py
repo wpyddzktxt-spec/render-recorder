@@ -89,6 +89,13 @@ HEADERS_PLAIN = {
 
 PLAYLIST_PORT = int(os.environ.get("PLAYLIST_PORT", "8765"))
 
+# --- Failover guard -------------------------------------------------------
+# The recorder normally runs on Render. It can also run on a GitHub Actions
+# runner as a failover (6h job limit). If BOTH instances recorded at once the
+# same stream would be sent to Telegram twice, so a runner sets
+# PRIMARY_HEALTH_URL and exits as soon as the primary becomes healthy again.
+PRIMARY_HEALTH_URL = (os.environ.get("PRIMARY_HEALTH_URL") or "").strip()
+
 # Known pkey -> pdkey pairs (community-maintained; screc / StreaMonitor)
 MOUFLON_KEYS = {
     "Zeechoej4aleeshi": "ubahjae7goPoodi6",
@@ -776,10 +783,25 @@ def process_live(name: str, live: dict, duration_s: int, state: dict) -> None:
     save_state(state)
 
 
+def _primary_healthy() -> bool:
+    """True when the primary (Render) recorder answers its health check.
+
+    A suspended/absent Render service answers 503 ("Service Suspended") or
+    nothing at all, which keeps the failover runner recording.
+    """
+    if not PRIMARY_HEALTH_URL:
+        return False
+    try:
+        r = requests.get(PRIMARY_HEALTH_URL, timeout=15)
+        return 200 <= r.status_code < 300
+    except Exception:
+        return False
+
+
 def main():
     threading.Thread(target=_send_worker, daemon=True, name="tg-send").start()
     server.start()
-    LOG.info("=== Recorder starting on Render ===")
+    LOG.info("=== Recorder starting (failover=%s) ===", bool(PRIMARY_HEALTH_URL))
     LOG.info(
         "Poll=%ss chunk=%dmin sc_chunk=%dmin target_bw=%d TG_max=%.0fMB models=%s",
         POLL_SEC,
@@ -808,6 +830,10 @@ def main():
     while True:
         iteration += 1
         any_live = False
+        if PRIMARY_HEALTH_URL and _primary_healthy():
+            LOG.info("primary recorder healthy (%s) — failover exiting", PRIMARY_HEALTH_URL)
+            save_state(state)
+            return
         try:
             for name in MODELS:
                 live = check_live(name)
@@ -857,6 +883,10 @@ def main():
                         live.get("viewers", 0),
                     )
                     time.sleep(1)  # tiny pause for CDN URL rotation
+                    if PRIMARY_HEALTH_URL and _primary_healthy():
+                        LOG.info("primary recorder came back — failover stops mid-wave")
+                        save_state(state)
+                        return
                 save_state(state)
 
             save_state(state)

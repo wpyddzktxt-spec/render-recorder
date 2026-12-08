@@ -1,0 +1,88 @@
+name: Recorder failover
+
+# Zero-cost failover recorder.
+#
+# The recorder normally runs on Render. If that service is down (suspended,
+# crashed, asleep past the keepalive) this workflow records on a GitHub runner
+# instead, so streams are still captured. It is a strict failover:
+#   * it starts only when Render /health is NOT 200;
+#   * monitor.py re-checks Render every loop and exits as soon as it is back,
+#     so the same stream is never sent to Telegram twice;
+#   * concurrency group = one recording run at a time, no overlap;
+#   * a job lives ~5h45m (runner limit is 6h) and dispatches its successor
+#     before exiting, so the next run starts immediately instead of waiting
+#     for the 10-minute cron tick.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: recorder-failover
+  cancel-in-progress: false
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir -r requirements.txt
+          ffmpeg -version | head -1
+
+      - name: Check primary recorder (Render)
+        id: primary
+        env:
+          PRIMARY_URL: https://auto-recorder-1w7r.onrender.com
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" -m 25 "$PRIMARY_URL/health" || echo 000)
+          echo "Render /health -> $code"
+          if [ "$code" = "200" ]; then
+            echo "up=true" >> "$GITHUB_OUTPUT"
+            echo "Primary is healthy - failover not needed."
+          else
+            echo "up=false" >> "$GITHUB_OUTPUT"
+            echo "Primary is down ($code) - recording here."
+          fi
+
+      - name: Record (failover)
+        if: steps.primary.outputs.up == 'false'
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          CHUNK_MIN: "8"
+          SC_CHUNK_MIN: "3"
+          HLS_TARGET_BW: "1500000"
+          TG_MAX_BYTES: "50331648"
+          POLL_SEC: "30"
+          WAVE_MAX_MIN: "360"
+          PYTHONUNBUFFERED: "1"
+          PRIMARY_HEALTH_URL: https://auto-recorder-1w7r.onrender.com/health
+        run: |
+          set -o pipefail
+          # 20640s = 5h44m. SIGINT lets ffmpeg finalize the current chunk
+          # (moov atom) so the last video is still playable and gets sent.
+          timeout -k 120 --signal=SIGINT 20640 python monitor.py 2>&1 | tee recorder.log
+          echo "--- tail ---"
+          tail -n 20 recorder.log
+
+      - name: Chain next run
+        if: always() && steps.primary.outputs.up == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          gh workflow run recorder-failover.yml --repo "$GITHUB_REPOSITORY" \
+            && echo "Queued successor run." || echo "Dispatch failed; cron will pick it up."

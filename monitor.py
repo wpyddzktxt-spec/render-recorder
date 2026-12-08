@@ -283,6 +283,21 @@ MODELS = {
 }
 
 
+# Stripchat publishes a model's stream under its numeric MODEL id, which does
+# not change between broadcasts. The public mirror occasionally reports
+# count=0 for a model that is actually live (and JustKatrin resolves to 0 even
+# while KatrinBloom, the same broadcast, resolves to 1), so these ids give a
+# direct liveness probe that does not depend on the mirror at all.
+STRIPCHAT_MODEL_IDS = {
+    "KatrinBloom": "21286181",
+    "JustKatrin": "21286181",  # same broadcast as KatrinBloom (white-label)
+}
+STRIPCHAT_EDGE_HOSTS = (
+    "edge-hls.saawsedge.com",
+    "edge-hls.growcdnssedge.com",
+)
+
+
 def _headers_for(name: str, url: str = "") -> dict:
     cfg = MODELS.get(name) or {}
     if cfg.get("headers"):
@@ -419,6 +434,7 @@ def _extract_stripchat(data: dict, name: str = "JustKatrin", headers: Optional[d
         "bw": bw,
         "headers": headers,
         "key": _stream_key(hls),
+        "source": "api",
     }
 
 
@@ -447,6 +463,7 @@ def _extract_bongacams(data: dict, name: str = "moonmaiden") -> Optional[dict]:
         "bw": bw,
         "headers": headers,
         "key": _stream_key(hls),
+        "source": "api",
     }
 
 
@@ -480,7 +497,48 @@ def check_live(name: str) -> Optional[dict]:
                     )
         except Exception as e:
             LOG.debug("%s: fallback check failed: %s", name, e)
+    # Last resort for stripchat: ask the CDN directly. The mirror can report
+    # offline while the broadcast is live, and a wrong "offline" costs the
+    # whole stream. _probe_hls never returns a master playlist, so an offline
+    # model still yields None here (media is 403/404 when not live).
+    if not live and cfg.get("platform") == "stripchat":
+        live = _probe_known_master(name)
     return live
+
+
+def _probe_known_master(name: str) -> Optional[dict]:
+    """Probe the stable per-model HLS master on the Stripchat CDN."""
+    mid = STRIPCHAT_MODEL_IDS.get(name)
+    if not mid:
+        return None
+    headers = _headers_for(name)
+    for host in STRIPCHAT_EDGE_HOSTS:
+        master = f"https://{host}/hls/{mid}/master/{mid}_480p.m3u8"
+        try:
+            probed = _probe_hls(master, headers)
+        except Exception as e:
+            LOG.debug("[%s] direct probe %s failed: %s", name, host, e)
+            continue
+        if not probed:
+            continue
+        play_url, segs, bw = probed
+        LOG.info(
+            "[%s] API said offline but %s is playable (bw=%s) — recording via direct probe",
+            name,
+            host,
+            bw,
+        )
+        return {
+            "hls": play_url,
+            "master": master,
+            "viewers": 0,
+            "segs": segs,
+            "bw": bw,
+            "headers": headers,
+            "key": mid,
+            "source": "direct",
+        }
+    return None
 
 
 def _ffprobe_bin() -> str:
@@ -733,6 +791,15 @@ def save_state(state: dict):
         STATE_FILE.write_text(json.dumps(state))
     except Exception as e:
         LOG.debug("state save: %s", e)
+    # Publish to the /status view on every transition. Previously the snapshot
+    # was taken only after a whole recording wave (up to WAVE_MAX_MIN = 6h), so
+    # /status kept answering "offline" for the entire live stream.
+    try:
+        snapshot = {k: dict(v) for k, v in state.items() if isinstance(v, dict)}
+        server.STATUS["models"] = snapshot
+        server.STATUS["checked"] = time.time()
+    except Exception as e:
+        LOG.debug("status publish: %s", e)
 
 
 # Async Telegram delivery: the next chunk starts recording immediately while
@@ -760,7 +827,11 @@ def _send_worker():
 
 def process_live(name: str, live: dict, duration_s: int, state: dict) -> None:
     """Record one chunk; deliver to TG asynchronously (no inter-chunk stall)."""
-    state[name] = {"status": "recording", "ts": time.time()}
+    state[name] = {
+        "status": "recording",
+        "ts": time.time(),
+        "src": live.get("source", "api"),
+    }
     save_state(state)
 
     headers = live.get("headers") or _headers_for(name, live.get("hls", ""))
@@ -865,7 +936,8 @@ def main():
                 if not live:
                     if iteration % 10 == 1:
                         LOG.info("[%s] offline", name)
-                    state[name] = {"status": "offline", "ts": time.time()}
+                    state[name] = {"status": "offline", "ts": time.time(), "src": "api"}
+                    save_state(state)
                     continue
 
                 # Skip only another model's white-label copy of this same stream.
@@ -878,6 +950,7 @@ def main():
                         recent_keys[key][0],
                     )
                     state[name] = {"status": "deduped", "ts": time.time()}
+                    save_state(state)
                     continue
 
                 any_live = True

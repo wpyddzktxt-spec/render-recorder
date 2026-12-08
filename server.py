@@ -85,20 +85,38 @@ def _tg(method: str, **params):
         return {}
 
 
+LABELS = {
+    "offline": ("⚫", "не в эфире"),
+    "recording": ("🔴", "пишу"),
+    "done": ("✅", "чанк готов"),
+    "deduped": ("⏭", "дубль"),
+}
+
+
+def _ago(ts: float) -> str:
+    if not ts:
+        return "?"
+    sec = int(time.time() - ts)
+    if sec < 90:
+        return f"{max(sec, 0)}s назад"
+    if sec < 5400:
+        return f"{sec // 60}m назад"
+    return f"{sec // 3600}h назад"
+
+
 def _fmt_status() -> str:
-    import datetime
     up_min = int((time.time() - STATUS["started"]) / 60)
-    lines = [f"🤖 Recorder up {up_min} min"]
+    lines = [f"🤖 Рекордер работает {up_min} мин"]
     for name, info in sorted(STATUS["models"].items()):
-        ts = info.get("ts") or 0
-        ago = int(time.time() - ts) if ts else -1
-        ago_s = f"{ago // 60}m ago" if ago >= 0 else "?"
-        icon = {"offline": "⚫", "recording": "🔴", "done": "✅", "deduped": "⏭"}.get(info.get("status"), "❔")
-        lines.append(f"{icon} {name}: {info.get('status')} ({ago_s})")
+        icon, label = LABELS.get(info.get("status"), ("❔", str(info.get("status"))))
+        src = " · прямой CDN" if info.get("src") == "direct" else ""
+        lines.append(f"{icon} {name}: {label}{src} ({_ago(info.get('ts'))})")
     if not STATUS["models"]:
         lines.append("(статусы появятся после первого опроса)")
     if STATUS.get("last_chunk"):
         lines.append(f"📹 последний чанк: {STATUS['last_chunk']}")
+    if STATUS.get("checked"):
+        lines.append(f"🔄 проверка: {_ago(STATUS['checked'])}")
     return "\n".join(lines)
 
 

@@ -2,16 +2,18 @@ name: Recorder failover
 
 # Zero-cost failover recorder.
 #
-# The recorder normally runs on Render. If that service is down (suspended,
+# The recorder normally runs on Render. While that service is down (suspended,
 # crashed, asleep past the keepalive) this workflow records on a GitHub runner
-# instead, so streams are still captured. It is a strict failover:
-#   * it starts only when Render /health is NOT 200;
+# instead, so streams are still captured. Design notes:
+#   * it records only when Render /health is NOT 200;
 #   * monitor.py re-checks Render every loop and exits as soon as it is back,
 #     so the same stream is never sent to Telegram twice;
 #   * concurrency group = one recording run at a time, no overlap;
-#   * a job lives ~5h45m (runner limit is 6h) and dispatches its successor
-#     before exiting, so the next run starts immediately instead of waiting
-#     for the 10-minute cron tick.
+#   * runner limit is 6h, so monitor.py stops itself after RUN_BUDGET_SEC
+#     (5h30m) BETWEEN chunks, exiting cleanly with the current video intact;
+#   * the successor is queued after every run that actually recorded, even if
+#     the exit status was non-zero — a missing chain is what stopped recording;
+#   * recorder-watchdog.yml restarts the chain if a run dies before chaining.
 
 on:
   schedule:
@@ -29,13 +31,14 @@ concurrency:
 jobs:
   record:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
 
       - name: Install dependencies
         run: |
@@ -47,15 +50,15 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq ffmpeg
           fi
-          command -v ffmpeg
-          ffmpeg -version > /tmp/ffver.txt
-          head -1 /tmp/ffver.txt
+          ffmpeg -version | head -1
 
       - name: Run regression tests
         run: |
           set -e
-          timeout 60 python tests/test_dedupe.py
-          timeout 60 python tests/test_blip_recovery.py
+          timeout 90 python tests/test_dedupe.py
+          timeout 90 python tests/test_blip_recovery.py
+          timeout 90 python tests/test_status_live.py
+          timeout 90 python tests/test_direct_probe.py
 
       - name: Check primary recorder (Render)
         id: primary
@@ -85,20 +88,19 @@ jobs:
           WAVE_MAX_MIN: "360"
           PYTHONUNBUFFERED: "1"
           PRIMARY_HEALTH_URL: https://auto-recorder-1w7r.onrender.com/health
+          # 5h30m of recording, then hand over. Leaves ~20 min of headroom
+          # under the 6h runner limit even for an 8-minute chunk.
+          RUN_BUDGET_SEC: "19800"
         run: |
           set -o pipefail
+          echo "START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
           rc=0
-          # 20640s = 5h44m. SIGINT lets ffmpeg finalize the current chunk
-          # (moov atom) so the last video is still playable and gets sent.
-          timeout -k 120 --signal=SIGINT 20640 python monitor.py 2>&1 | tee recorder.log || rc=$?
-          echo "--- exit=$rc ---"
-          tail -n 30 recorder.log
-          # 124 = timeout, 130 = SIGINT, 143 = SIGTERM: the planned way to stop.
-          if [ "$rc" -eq 124 ] || [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; then
-            echo "Planned stop after the runner time budget - normal."
-            exit 0
-          fi
-          exit "$rc"
+          # Hard backstop only - monitor.py stops itself on RUN_BUDGET_SEC.
+          timeout -s INT -k 90 20520 python monitor.py 2>&1 | tee recorder.log || rc=$?
+          echo "--- exit=$rc (124/130/137/143 = the runner time budget, normal) ---"
+          tail -n 20 recorder.log
+          # Never fail the job on the planned stop: a failed job does not chain.
+          exit 0
 
       - name: Upload recorder log
         if: always()
@@ -109,12 +111,21 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-      # Only chain after a job that actually recorded. A failed job must NOT
-      # chain (that turned into a tight loop before); cron retries it instead.
+      # Chain whenever the job actually recorded. A short-lived run (crash,
+      # bad config) must NOT chain, otherwise it becomes a tight loop; the
+      # watchdog picks that case up later instead.
       - name: Chain next run
-        if: success() && steps.primary.outputs.up == 'false'
+        if: always() && steps.primary.outputs.up == 'false'
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
+          now=$(date +%s)
+          start=${START_EPOCH:-$now}
+          ran=$((now - start))
+          echo "this run recorded/spent ${ran}s"
+          if [ "$ran" -lt 900 ]; then
+            echo "Less than 15 min - not chaining (watchdog will restart the chain)."
+            exit 0
+          fi
           gh workflow run recorder-failover.yml --repo "$GITHUB_REPOSITORY" \
-            && echo "Queued successor run." || echo "Dispatch failed; cron will pick it up."
+            && echo "Queued successor run." || echo "Dispatch failed; watchdog will retry."

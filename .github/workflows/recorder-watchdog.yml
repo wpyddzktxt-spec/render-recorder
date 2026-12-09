@@ -1,0 +1,52 @@
+name: Recorder watchdog
+
+# Safety net for the failover recorder.
+#
+# A GitHub job can die in ways that never reach its final "chain next run"
+# step (cancelled run, killed runner, workflow edit). GitHub's own cron for
+# this repository fires only a few times a day, so without this watchdog a
+# dead chain can mean hours without recordings. Every 30 minutes: if Render is
+# still unhealthy and no failover run is active or queued, start one.
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: recorder-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Restart the failover chain if it died
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          PRIMARY_URL: https://auto-recorder-1w7r.onrender.com
+        run: |
+          set -e
+          code=$(curl -s -o /dev/null -w "%{http_code}" -m 25 "$PRIMARY_URL/health" || echo 000)
+          echo "Render /health -> $code"
+          if [ "$code" = "200" ]; then
+            echo "Primary recorder is healthy - nothing to do."
+            exit 0
+          fi
+
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" \
+            --workflow recorder-failover.yml --limit 20 \
+            --json status --jq '[.[] | select(.status=="in_progress" or .status=="queued" or .status=="waiting" or .status=="pending" or .status=="requested")] | length')
+          echo "active/queued failover runs: $runs"
+          if [ "$runs" -gt 0 ]; then
+            echo "Recorder already active or queued."
+            exit 0
+          fi
+
+          echo "No recorder running while the primary is down - starting one."
+          gh workflow run recorder-failover.yml --repo "$GITHUB_REPOSITORY"

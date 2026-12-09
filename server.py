@@ -69,7 +69,13 @@ def _keepalive_loop():
 
 # ---------------- Telegram command listener ----------------
 
-def _tg(method: str, **params):
+def _tg(method: str, _http_timeout: float = 25, **params):
+    """Call a Telegram Bot API method.
+
+    `_http_timeout` is the socket timeout and is NOT sent to Telegram. A
+    getUpdates long poll must use a socket timeout larger than its own
+    `timeout` argument, otherwise every poll ends in a read timeout.
+    """
     token = os.environ.get("BOT_TOKEN", "")
     if not token:
         return {}
@@ -78,7 +84,7 @@ def _tg(method: str, **params):
         req = urllib.request.Request(
             f"https://api.telegram.org/bot{token}/{method}", data=data
         )
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=_http_timeout) as resp:
             return json.loads(resp.read().decode())
     except Exception as e:
         LOG.warning("tg %s failed: %s", method, e)
@@ -145,7 +151,7 @@ def _tg_loop():
     offset = 0
     while True:
         try:
-            r = _tg("getUpdates", offset=offset, timeout=25)
+            r = _tg("getUpdates", _http_timeout=40, offset=offset, timeout=25)
             for upd in r.get("result") or []:
                 offset = upd["update_id"] + 1
                 msg = upd.get("message") or {}

@@ -61,6 +61,11 @@ TG_MAX_BYTES = int(os.environ.get("TG_MAX_BYTES", str(48 * 1024 * 1024)))
 WAVE_MAX_MIN = int(os.environ.get("WAVE_MAX_MIN", "360"))
 # How long a stream id stays blocked for OTHER models (white-label duplicates).
 DEDUPE_SEC = int(os.environ.get("DEDUPE_SEC", "900"))  # 15 min
+# Graceful self-stop for the GitHub Actions failover: the runner kills a job
+# hard at 6h, and a SIGINT/SIGKILL there loses the chunk being written and
+# makes the step fail (so the successor was never queued). monitor.py instead
+# stops itself between chunks and exits 0. 0 = run forever (Render).
+RUN_BUDGET_SEC = int(os.environ.get("RUN_BUDGET_SEC", "0"))
 
 LOG = logging.getLogger("recorder")
 logging.basicConfig(
@@ -917,6 +922,10 @@ def main():
 
     state = load_state()
     iteration = 0
+    # Self-imposed deadline so a runner hands over to the next one cleanly.
+    deadline = (time.monotonic() + RUN_BUDGET_SEC) if RUN_BUDGET_SEC else None
+    if deadline:
+        LOG.info("run budget %ss — will hand over to a fresh runner", RUN_BUDGET_SEC)
     # stream-key -> (model that recorded it, timestamp). Used ONLY to stop two
     # white-label names of the SAME stream (KatrinBloom == JustKatrin, id
     # 21286181) recording in parallel. A model must never be skipped for its own
@@ -926,6 +935,10 @@ def main():
     while True:
         iteration += 1
         any_live = False
+        if deadline and time.monotonic() >= deadline:
+            LOG.info("run budget reached — stopping cleanly for a fresh runner")
+            save_state(state)
+            return
         if PRIMARY_HEALTH_URL and _primary_healthy():
             LOG.info("primary recorder healthy (%s) — failover exiting", PRIMARY_HEALTH_URL)
             save_state(state)
@@ -969,6 +982,10 @@ def main():
                 # Cap continuous record per detection wave to avoid stuck loops
                 wave_start = time.time()
                 while time.time() - wave_start < WAVE_MAX_MIN * 60:
+                    if deadline and time.monotonic() >= deadline:
+                        LOG.info("run budget reached mid-wave — stopping cleanly")
+                        save_state(state)
+                        return
                     process_live(name, live, duration_s, state)
                     if key:
                         recent_keys[key] = (name, time.time())
@@ -1006,4 +1023,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # A runner sends SIGINT when its time budget is over. Exit 0 so the
+        # job counts as planned and queues its successor instead of failing.
+        LOG.info("interrupted (SIGINT) — exiting cleanly")
+        sys.exit(0)

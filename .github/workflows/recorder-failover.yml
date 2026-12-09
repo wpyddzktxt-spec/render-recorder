@@ -19,6 +19,15 @@ on:
   schedule:
     - cron: "*/10 * * * *"
   workflow_dispatch:
+    inputs:
+      run_budget_sec:
+        description: "Seconds to record before handing over (default 19800 = 5h30m)"
+        required: false
+        default: "19800"
+      min_run_sec:
+        description: "Minimum runtime required to queue a successor (default 900)"
+        required: false
+        default: "900"
 
 permissions:
   contents: read
@@ -90,13 +99,14 @@ jobs:
           PRIMARY_HEALTH_URL: https://auto-recorder-1w7r.onrender.com/health
           # 5h30m of recording, then hand over. Leaves ~20 min of headroom
           # under the 6h runner limit even for an 8-minute chunk.
-          RUN_BUDGET_SEC: "19800"
+          RUN_BUDGET_SEC: ${{ inputs.run_budget_sec || '19800' }}
         run: |
           set -o pipefail
           echo "START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
           rc=0
           # Hard backstop only - monitor.py stops itself on RUN_BUDGET_SEC.
           timeout -s INT -k 90 20520 python monitor.py 2>&1 | tee recorder.log || rc=$?
+          echo "run budget was ${RUN_BUDGET_SEC}s"
           echo "--- exit=$rc (124/130/137/143 = the runner time budget, normal) ---"
           tail -n 20 recorder.log
           # Never fail the job on the planned stop: a failed job does not chain.
@@ -122,9 +132,10 @@ jobs:
           now=$(date +%s)
           start=${START_EPOCH:-$now}
           ran=$((now - start))
-          echo "this run recorded/spent ${ran}s"
-          if [ "$ran" -lt 900 ]; then
-            echo "Less than 15 min - not chaining (watchdog will restart the chain)."
+          min_run=${{ inputs.min_run_sec || '900' }}
+          echo "this run recorded/spent ${ran}s (chain threshold ${min_run}s)"
+          if [ "$ran" -lt "$min_run" ]; then
+            echo "Shorter than the chain threshold - not chaining (watchdog will restart the chain)."
             exit 0
           fi
           gh workflow run recorder-failover.yml --repo "$GITHUB_REPOSITORY" \
